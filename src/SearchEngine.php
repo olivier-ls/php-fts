@@ -78,7 +78,8 @@ final class SearchEngine implements \Countable
      * Reopening with a schema that contradicts the frozen one is refused
      * rather than ignored: the segments on disk were written to the old one.
      *
-     * @throws StorageException when the directory cannot be created or read
+     * @throws StorageException when the directory cannot be created or read, or
+     *         holds an index none of whose commits can be opened
      * @throws FtsException     when the declared schema is not the frozen one
      */
     public static function open(string $directory, ?Schema $schema = null): self
