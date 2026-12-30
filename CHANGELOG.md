@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
-## [2.0.1] — Unreleased
+## [2.0.1] — 2026-12-30
 
 No format change: a 2.0.0 index opens as it is.
 
