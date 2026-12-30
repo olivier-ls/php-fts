@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Ols\PhpFts\Tests\Index;
 
+use Ols\PhpFts\Exception\CorruptSegmentException;
 use Ols\PhpFts\Exception\StorageException;
 use Ols\PhpFts\Index\IndexDirectory;
 use Ols\PhpFts\Index\MergePolicy;
@@ -187,6 +188,135 @@ class IndexDirectoryTest extends TestCase
 
         $this->assertSame(1, $this->index()->generation());
         $this->assertSame(1, $this->index()->count());
+    }
+
+    /** Path of the segment the newest commit added last. */
+    private function newestSegment(int $generation): string
+    {
+        $segments = Manifest::read($this->dir, $generation)->segments;
+
+        return $this->dir . '/' . $segments[count($segments) - 1]['name'] . '.fts';
+    }
+
+    private function truncate(string $path): void
+    {
+        file_put_contents($path, substr((string) file_get_contents($path), 0, -50));
+    }
+
+    /**
+     * Leaves a file present and impossible to open.
+     *
+     * By a symbolic link, which the library refuses to follow, rather than by
+     * permissions, which do not stop root. Windows needs a privilege to create
+     * one, and there a directory in the file's place does the same.
+     */
+    private function obstruct(string $path): void
+    {
+        rename($path, $path . '.aside');
+        PHP_OS_FAMILY === 'Windows' ? mkdir($path) : symlink($path . '.aside', $path);
+    }
+
+    private function release(string $path): void
+    {
+        PHP_OS_FAMILY === 'Windows' ? rmdir($path) : unlink($path);
+        rename($path . '.aside', $path);
+    }
+
+    #[Test]
+    public function an_index_none_of_whose_commits_is_intact_is_not_an_empty_one(): void
+    {
+        $this->index()->putMany(['sku-1' => ['title' => 'First']]);
+        $this->index()->delete('unknown');
+        $path  = $this->newestSegment(1);
+        $bytes = (string) file_get_contents($path);
+        $this->truncate($path);
+
+        try {
+            $this->index();
+            $this->fail('a damaged index opened as though it were empty');
+        } catch (CorruptSegmentException $e) {
+            $this->assertStringContainsString('It is not empty', $e->getMessage());
+        }
+
+        // Nothing was touched on the way out: putting the file back is enough.
+        file_put_contents($path, $bytes);
+        $this->assertSame(1, $this->index()->count());
+    }
+
+    #[Test]
+    public function an_open_index_does_not_accept_writes_once_every_commit_is_damaged(): void
+    {
+        $index = $this->index();
+        $index->putMany(['sku-1' => ['title' => 'First']]);
+        $this->truncate($this->newestSegment(1));
+
+        $this->expectException(CorruptSegmentException::class);
+
+        $index->put('sku-2', ['title' => 'Second']);
+    }
+
+    #[Test]
+    public function an_index_whose_files_cannot_be_opened_is_not_an_empty_one(): void
+    {
+        $this->index()->putMany(['sku-1' => ['title' => 'First']]);
+        $path = $this->newestSegment(1);
+        $this->obstruct($path);
+
+        try {
+            $this->index();
+            $this->fail('an inaccessible index opened as though it were empty');
+        } catch (StorageException $e) {
+            $this->assertStringContainsString('none of them can be opened', $e->getMessage());
+        } finally {
+            $this->release($path);
+        }
+
+        $this->assertSame(1, $this->index()->count());
+    }
+
+    #[Test]
+    public function writing_goes_on_after_a_torn_commit(): void
+    {
+        $index = $this->index();
+        $index->putMany(['sku-1' => ['title' => 'First']]);
+        $index->putMany(['sku-2' => ['title' => 'Second']]);
+        $this->truncate($this->newestSegment(2));
+
+        $this->index()->put('sku-3', ['title' => 'Third']);
+        $this->index()->put('sku-4', ['title' => 'Fourth']);
+
+        $reopened = $this->index();
+
+        $this->assertSame(['sku-1' => true, 'sku-2' => false, 'sku-3' => true, 'sku-4' => true], [
+            'sku-1' => $reopened->has('sku-1'),
+            'sku-2' => $reopened->has('sku-2'),
+            'sku-3' => $reopened->has('sku-3'),
+            'sku-4' => $reopened->has('sku-4'),
+        ]);
+        $this->assertTrue($reopened->delete('sku-1'));
+        $this->assertSame(2, $this->index()->count());
+    }
+
+    #[Test]
+    public function a_commit_that_merely_cannot_be_opened_is_not_written_over(): void
+    {
+        $index = $this->index();
+        $index->putMany(['sku-1' => ['title' => 'First']]);
+        $index->putMany(['sku-2' => ['title' => 'Second']]);
+        $path = $this->newestSegment(2);
+        $this->obstruct($path);
+
+        try {
+            $this->index()->put('sku-3', ['title' => 'Third']);
+            $this->fail('a write was accepted on top of a commit that may still be good');
+        } catch (StorageException $e) {
+            $this->assertStringContainsString('Refusing to write', $e->getMessage());
+        } finally {
+            $this->release($path);
+        }
+
+        $this->index()->put('sku-3', ['title' => 'Third']);
+        $this->assertSame(3, $this->index()->count(), 'and nothing was lost once it opens again');
     }
 
     // =========================================================================

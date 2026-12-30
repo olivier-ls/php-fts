@@ -7,6 +7,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.0.1] — Unreleased
+
+No format change: a 2.0.0 index opens as it is.
+
+### Fixed
+
+- **A damaged or unreadable index no longer opens as an empty one.** When none
+  of the commits in the directory could be opened — a segment cut short by a
+  copy, permissions that differ between two users — the index came back with no
+  documents and no error, and anything then written to it was gone at the next
+  open. It now throws `CorruptSegmentException` when the newest commit is
+  damaged and `StorageException` when it cannot be opened. Both are
+  `StorageException`s, so one catch covers them. Code that opens an index
+  without a `catch` may now see an exception where it silently got no results.
+- **Writing works again after a torn commit.** Reads already stepped back to the
+  commit before it, but every write then failed with "Refusing to overwrite an
+  existing commit" until someone deleted the file by hand. The next commit is
+  now numbered after the newest file present.
+- **A commit that merely cannot be opened is not written over.** If the newest
+  commit's files exist and cannot be opened, a write is refused rather than
+  published from the older state, which would have discarded it.
+- A reader that listed the commits just before writers replaced all of them
+  looks again instead of reporting an empty index.
+
+### Documentation
+
+- The README claimed Elasticsearch's typo rule. It has its thresholds, but
+  requires the first two characters to be right and counts a swap of two letters
+  as two edits. Both are now under Limits.
+- The PDO example casts its price, without which it cannot be filtered by range.
+- A query with no indexable character returns every document; the README said it
+  returned none.
+
+---
+
 ## [2.0.0] — 2026-09-11
 
 A rewrite of the index and the query planner. **Segment format version 2:

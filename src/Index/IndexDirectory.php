@@ -89,6 +89,12 @@ final class IndexDirectory
     /** @var Bitset[] deletions per segment, same keys */
     private array $deletions = [];
 
+    /** Why a commit newer than the one loaded could not be opened, when its files are still there. */
+    private ?StorageException $inaccessible = null;
+
+    /** How often a reader looks again when every commit it listed was gone. */
+    private const LOAD_ATTEMPTS = 5;
+
     /** Commit files kept behind the newest, so a rollback has somewhere to land. */
     private const COMMITS_KEPT = 3;
 
@@ -306,7 +312,7 @@ final class IndexDirectory
         $this->lock->withLock(function () use ($documents): void {
             // Re-read inside the lock: another process may have committed since
             // this object was opened, and its work must not be dropped.
-            $this->load();
+            $this->loadForWriting();
 
             // ── Why this spills into several segments ─────────────────────
             //
@@ -471,7 +477,7 @@ final class IndexDirectory
     public function delete(string|int $id): bool
     {
         return (bool) $this->lock->withLock(function () use ($id): bool {
-            $this->load();
+            $this->loadForWriting();
 
             $located = $this->locate((string) $id);
 
@@ -545,7 +551,7 @@ final class IndexDirectory
     public function optimize(): void
     {
         $this->lock->withLock(function (): void {
-            $this->load();
+            $this->loadForWriting();
 
             $positions = $this->policy->selectAll($this->descriptors());
 
@@ -851,25 +857,48 @@ final class IndexDirectory
      * cut short fails its length check, and the generation before it is tried
      * instead. An empty directory yields the initial, empty manifest.
      *
-     * @throws StorageException
+     * A directory that holds commits and none that opens does **not**: it
+     * throws. It used to come back as the empty index, so one truncated file or
+     * one wrong permission made a whole catalogue read as "no results", and
+     * whatever was then written to it was lost at the next open.
+     *
+     * @throws CorruptSegmentException when no commit left is intact
+     * @throws StorageException        when none can be opened
      */
-    private function load(): void
+    private function load(int $attempt = 1): void
     {
-        $this->segments  = [];
-        $this->deletions = [];
+        $this->segments     = [];
+        $this->deletions    = [];
+        $this->inaccessible = null;
 
         $generations = Manifest::generations($this->directory);
 
+        /** @var StorageException|null $newestFailure why the newest commit could not be used */
+        $newestFailure = null;
+
         foreach ($generations as $generation) {
+            $path = $this->directory . '/commit.' . $generation;
+
             try {
                 $manifest = Manifest::read($this->directory, $generation);
                 $segments = [];
 
                 foreach ($manifest->segments as $entry) {
-                    $segments[] = SegmentIndex::open($this->segmentPath($entry['name']));
+                    $path       = $this->segmentPath($entry['name']);
+                    $segments[] = SegmentIndex::open($path);
                 }
-            } catch (CorruptSegmentException | StorageException) {
+            } catch (StorageException $failure) {
                 // This commit cannot be trusted. Try the one before it.
+                $newestFailure ??= $failure;
+
+                // A file that is there and will not open is not a torn commit:
+                // it is a permission, a lock, a full descriptor table. What it
+                // holds may be perfectly good, so a writer must not build on
+                // the commit before it. See loadForWriting().
+                if (!$failure instanceof CorruptSegmentException && file_exists($path)) {
+                    $this->inaccessible ??= $failure;
+                }
+
                 continue;
             }
 
@@ -895,7 +924,56 @@ final class IndexDirectory
             return;
         }
 
-        $this->manifest = Manifest::initial();
+        if ($newestFailure === null) {
+            $this->manifest = Manifest::initial();
+
+            return;
+        }
+
+        // A reader takes no lock, so writers may have published enough commits
+        // since the listing above for every file on it to have been cleaned up.
+        // The index is fine; the list is old. Only then is looking again worth
+        // anything.
+        if ($attempt < self::LOAD_ATTEMPTS && Manifest::generations($this->directory) !== $generations) {
+            $this->load($attempt + 1);
+
+            return;
+        }
+
+        $message = "The index in {$this->directory} holds " . count($generations)
+            . ' commit(s) and none of them can be opened. It is not empty: restore its files or their'
+            . ' permissions, or delete the directory and reindex. The newest one failed with: '
+            . $newestFailure->getMessage();
+
+        throw $newestFailure instanceof CorruptSegmentException
+            ? new CorruptSegmentException($message, 0, $newestFailure)
+            : new StorageException($message, 0, $newestFailure);
+    }
+
+    /**
+     * Loads the newest commit, and refuses to go on from an older one while the
+     * newest may still be good.
+     *
+     * Two reasons bring a load to an older commit. A torn commit is lost, and
+     * writing after it is how the index moves on. A file that merely cannot be
+     * opened right now is not lost, and a commit published over it would drop
+     * everything it holds, silently and for good.
+     *
+     * @throws StorageException
+     */
+    private function loadForWriting(): void
+    {
+        $this->load();
+
+        if ($this->inaccessible !== null) {
+            throw new StorageException(
+                "Refusing to write to the index in {$this->directory}: its newest commit cannot be opened,"
+                . ' and writing now would discard it. Check the permissions of its files. The cause: '
+                . $this->inaccessible->getMessage(),
+                0,
+                $this->inaccessible,
+            );
+        }
     }
 
     /**
@@ -931,7 +1009,12 @@ final class IndexDirectory
         // written, and their files removed.
         $retired = $this->pruneRetired($retired ?? $this->manifest->retired);
 
-        $this->manifest->next($segments, $retired, $schema)->write($this->directory);
+        // Numbered after the newest file present, not after the commit loaded:
+        // when a torn commit was stepped over they differ, and its number is
+        // taken.
+        $newest = Manifest::generations($this->directory)[0] ?? 0;
+
+        $this->manifest->next($segments, $retired, $schema, $newest)->write($this->directory);
 
         $this->load();
         $this->forgetOldCommits();

@@ -48,7 +48,7 @@ to configure beyond a directory path.
 
 - **Typo tolerance you can reason about** — a query word matches an indexed word
   within an edit budget (nothing under three characters, one edit up to five,
-  two beyond: the same rule as Elasticsearch's `fuzziness: AUTO`). Edits are
+  two beyond: the thresholds of Elasticsearch's `fuzziness: AUTO`). Edits are
   counted in **characters, not bytes**, so one mistyped Cyrillic or Arabic
   letter costs one edit, not two.
 - **Prefix completion** — `leath` finds `leatherman`, `inox` finds `inoxydable`.
@@ -192,7 +192,7 @@ across systems: `٢٠٢٤` and `2024` are the same term, and so are `۱۲۳`, `�
 `việt` — which a hand-written table got wrong for 916 code points.
 
 Anything outside the twenty-six is treated as a separator: a language written in
-it finds **nothing** rather than finding it badly. See [Limits](#limits).
+it is not indexed at all, rather than indexed badly. See [Limits](#limits).
 
 ---
 
@@ -214,11 +214,15 @@ $engine->clear();               // wipe the index
 
 `putMany()` takes anything iterable and holds **one segment's worth** of data
 rather than the whole input, so an import is bounded in memory whatever its
-size. Yield straight out of a cursor:
+size. Yield straight out of a cursor — and cast the numbers, because PDO returns
+a `DECIMAL` as a string, which would be inferred as text and could not be
+filtered by range:
 
 ```php
 $engine->putMany((function () use ($pdo) {
     foreach ($pdo->query('SELECT * FROM products') as $row) {
+        $row['price'] = (float) $row['price'];
+
         yield $row['sku'] => $row;
     }
 })());
@@ -541,7 +545,14 @@ Stated plainly, because finding out later is worse:
   and Thai. What has been judged in one language is **order** — whether the best
   result comes first. That needs a native reader, not another test.
 - **Outside the twenty-six systems, nothing is indexed.** Tibetan, Mongolian and
-  Cherokee find nothing rather than finding it badly.
+  Cherokee text is not searchable. A query made only of such characters, or of
+  punctuation, holds no word at all and so behaves like an empty one: it returns
+  every document.
+- **The first two characters of a word must be right.** `couetau` finds
+  `couteau`; `vouteau` does not. Elasticsearch has no such rule by default.
+- **Two swapped letters count as two edits**, where Elasticsearch counts one. So
+  `couetau` finds `couteau`, but in a word of five characters or fewer a swap is
+  out of budget: `aceir` does not find `acier`.
 - **A word inside a longer word is not found.** `shoe` does not match
   `snowshoes`. Deliberate: the alternative returns *Victorinox* for `inox`.
 - **Languages that inflect by prefix are not bridged.** Arabic and Hebrew attach
@@ -583,6 +594,11 @@ search_data/
 A commit is one atomic rename of a manifest, so a reader sees either the old set
 of segments or the new one, never a mixture. A segment nobody's manifest names is
 invisible, which is what makes an interrupted write debris rather than damage.
+
+If the newest commit turns out to be torn, the one before it is used. If none of
+them can be opened — files cut short by a copy, or permissions that differ
+between your cron and your web server — opening the index throws a
+`StorageException` rather than presenting it as empty.
 
 Files are portable — copy the directory between servers, no rebuild.
 

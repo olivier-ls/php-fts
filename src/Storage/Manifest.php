@@ -91,11 +91,12 @@ final class Manifest
      * @param array<int, array{name: string, documents: int, deleted: string}> $segments
      * @param array<int, array{name: string, at: int}>                         $retired
      * @param array<string, mixed>|null                                         $schema null keeps the frozen schema
+     * @param int $newest the highest generation present on disk, which is above this one when a torn commit was stepped over
      */
-    public function next(array $segments, array $retired = [], ?array $schema = null): self
+    public function next(array $segments, array $retired = [], ?array $schema = null, int $newest = 0): self
     {
         return new self(
-            $this->generation + 1,
+            max($this->generation, $newest) + 1,
             array_values($segments),
             array_values($retired),
             time(),

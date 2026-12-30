@@ -337,11 +337,16 @@ class SecurityTest extends TestCase
         }
 
         // Reading falls back to the previous commit when one cannot be
-        // trusted, and a symlinked commit cannot: the index opens empty rather
-        // than opening whatever the link pointed at.
-        $engine = SearchEngine::open($index);
+        // trusted, and a symlinked commit cannot. Here there is no previous
+        // one, so opening is refused: neither what the link points at nor an
+        // index that looks empty.
+        try {
+            SearchEngine::open($index);
+            $this->fail('Expected the symlinked commit to be refused');
+        } catch (StorageException $e) {
+            $this->assertStringContainsString('symbolic link', $e->getMessage());
+        }
 
-        $this->assertSame(0, $engine->count());
         $this->assertSame('DO NOT READ THROUGH ME', file_get_contents($victim));
     }
 
